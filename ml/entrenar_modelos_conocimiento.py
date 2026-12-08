@@ -26,7 +26,6 @@ from sklearn.metrics import (
     davies_bouldin_score,
     f1_score,
     mean_absolute_error,
-    precision_recall_curve,
     precision_score,
     r2_score,
     recall_score,
@@ -126,6 +125,12 @@ def ensure_schema(conn):
       recencia_dias INTEGER NOT NULL,
       gasto_total_cliente NUMERIC(10,2) NOT NULL,
       no_show_rate_cliente NUMERIC(5,4) NOT NULL,
+      dias_anticipacion INTEGER NOT NULL DEFAULT 1,
+      reprogramaciones_previas INTEGER NOT NULL DEFAULT 0,
+      confirmacion_recordatorio TEXT NOT NULL DEFAULT 'pendiente',
+      anticipo_pagado BOOLEAN NOT NULL DEFAULT FALSE,
+      inasistencias_previas INTEGER NOT NULL DEFAULT 0,
+      cancelaciones_previas INTEGER NOT NULL DEFAULT 0,
       canal TEXT NOT NULL,
       seed_run_id TEXT NOT NULL,
       created_at TIMESTAMP NOT NULL DEFAULT NOW()
@@ -182,6 +187,14 @@ def ensure_schema(conn):
       color TEXT NOT NULL,
       created_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE analitica.ml_citas_dataset
+      ADD COLUMN IF NOT EXISTS dias_anticipacion INTEGER NOT NULL DEFAULT 1,
+      ADD COLUMN IF NOT EXISTS reprogramaciones_previas INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS confirmacion_recordatorio TEXT NOT NULL DEFAULT 'pendiente',
+      ADD COLUMN IF NOT EXISTS anticipo_pagado BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS inasistencias_previas INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS cancelaciones_previas INTEGER NOT NULL DEFAULT 0;
     """
     with conn.cursor() as cur:
         cur.execute(ddl)
@@ -208,6 +221,8 @@ def generate_dataset(servicios, locales, barberos, rows=1000, seed=42):
         recencia = int(np.clip(np.random.gamma(3.0, 18.0), 1, 220))
         gasto = float(np.clip(np.random.gamma(4.5, 180.0), 120, 4800))
         no_show_rate = float(np.clip(np.random.beta(1.6, 7.0), 0.01, 0.72))
+        inasistencias_previas = int(np.clip(np.random.poisson(0.45) + (random.random() < 0.08), 0, 5))
+        cancelaciones_previas = int(np.clip(np.random.poisson(0.65), 0, 5))
         clientes.append(
             {
                 "ref": i,
@@ -216,6 +231,8 @@ def generate_dataset(servicios, locales, barberos, rows=1000, seed=42):
                 "recencia": recencia,
                 "gasto": gasto,
                 "no_show_rate": no_show_rate,
+                "inasistencias_previas": inasistencias_previas,
+                "cancelaciones_previas": cancelaciones_previas,
             }
         )
 
@@ -239,17 +256,39 @@ def generate_dataset(servicios, locales, barberos, rows=1000, seed=42):
         tarde = 1 if hora_int >= 17 else 0
         fin_semana = 1 if dia_semana >= 6 else 0
         recordatorio = random.random() < 0.68
+        dias_anticipacion = int(np.clip(np.random.gamma(2.2, 4.5), 1, 35))
+        reprogramaciones_previas = int(np.clip(np.random.poisson(0.25), 0, 4))
+        if not recordatorio:
+            confirmacion_recordatorio = "no_enviado"
+        else:
+            confirmation_roll = random.random()
+            confirmacion_recordatorio = (
+                "confirmado" if confirmation_roll < 0.58
+                else "pendiente" if confirmation_roll < 0.94
+                else "rechazado"
+            )
+        anticipo_probability = 0.25 + (0.20 if cliente["gasto"] > 1200 else 0)
+        anticipo_pagado = random.random() < anticipo_probability
 
-        risk = (
-            0.10
-            + cliente["no_show_rate"] * 0.55
-            + (0.09 if tarde else 0)
-            + (0.07 if fin_semana else 0)
-            + (0.08 if cliente["recencia"] > 90 else 0)
-            - (0.08 if recordatorio else 0)
-            - min(cliente["frecuencia"], 12) * 0.006
+        # Riesgo sintético explicable. Todas las variables existen antes de la cita;
+        # el muestreo Bernoulli conserva incertidumbre y evita un dataset perfecto.
+        logit = (
+            -4.0
+            + cliente["inasistencias_previas"] * 0.75
+            + cliente["cancelaciones_previas"] * 0.35
+            + reprogramaciones_previas * 0.70
+            + max(dias_anticipacion - 7, 0) * 0.06
+            + (1.10 if confirmacion_recordatorio == "pendiente" else 0)
+            + (1.70 if confirmacion_recordatorio == "rechazado" else 0)
+            + (0.75 if confirmacion_recordatorio == "no_enviado" else 0)
+            - (1.20 if anticipo_pagado else 0)
+            + (0.55 if tarde else 0)
+            + (0.40 if fin_semana else 0)
+            + (0.65 if cliente["recencia"] > 90 else 0)
+            - min(cliente["frecuencia"], 10) * 0.07
+            + cliente["no_show_rate"] * 0.90
         )
-        risk = float(np.clip(risk, 0.03, 0.88))
+        risk = float(1.0 / (1.0 + np.exp(-logit)))
 
         if fecha > today:
             estado = "pendiente"
@@ -286,6 +325,12 @@ def generate_dataset(servicios, locales, barberos, rows=1000, seed=42):
                 cliente["recencia"],
                 round(cliente["gasto"], 2),
                 round(cliente["no_show_rate"], 4),
+                dias_anticipacion,
+                reprogramaciones_previas,
+                confirmacion_recordatorio,
+                anticipo_pagado,
+                cliente["inasistencias_previas"],
+                cliente["cancelaciones_previas"],
                 canal,
                 run_id,
             )
@@ -300,7 +345,9 @@ def seed_dataset(conn, rows):
       cliente_ref, cliente_nombre, local_id, local_nombre, servicio_id, servicio_nombre,
       barbero_id, barbero_nombre, fecha, hora, dia_semana, semana, precio, duracion,
       monto_pagado, estado_cita, recordatorio_enviado, frecuencia_cliente, recencia_dias,
-      gasto_total_cliente, no_show_rate_cliente, canal, seed_run_id
+      gasto_total_cliente, no_show_rate_cliente, dias_anticipacion,
+      reprogramaciones_previas, confirmacion_recordatorio, anticipo_pagado,
+      inasistencias_previas, cancelaciones_previas, canal, seed_run_id
     """
     with conn.cursor() as cur:
         cur.execute("TRUNCATE analitica.ml_citas_dataset RESTART IDENTITY CASCADE")
@@ -340,13 +387,15 @@ def save_metric(conn, model_key, model_name, algorithm, samples, metrics, artifa
 
 def train_no_show(conn, df):
     train_df = df[df["estado_cita"] != "pendiente"].copy()
-    train_df["target"] = (train_df["estado_cita"] == "no_show").astype(int)
+    train_df["target"] = train_df["estado_cita"].isin(["no_show", "cancelada"]).astype(int)
     features = [
         "local_nombre", "servicio_nombre", "barbero_nombre", "dia_semana", "semana", "precio",
         "duracion", "recordatorio_enviado", "frecuencia_cliente", "recencia_dias",
-        "gasto_total_cliente", "no_show_rate_cliente", "canal",
+        "gasto_total_cliente", "no_show_rate_cliente", "dias_anticipacion",
+        "reprogramaciones_previas", "confirmacion_recordatorio", "anticipo_pagado",
+        "inasistencias_previas", "cancelaciones_previas", "canal",
     ]
-    categorical = ["local_nombre", "servicio_nombre", "barbero_nombre", "canal"]
+    categorical = ["local_nombre", "servicio_nombre", "barbero_nombre", "confirmacion_recordatorio", "canal"]
     numeric = [f for f in features if f not in categorical]
 
     x_train, x_test, y_train, y_test = train_test_split(
@@ -417,13 +466,26 @@ def train_no_show(conn, df):
         cv=cv,
         method="predict_proba",
     )[:, 1]
-    threshold_precision, threshold_recall, thresholds = precision_recall_curve(y_train, oof_probability)
-    beta_squared = 4.0
-    f2_scores = (
-        (1 + beta_squared) * threshold_precision[:-1] * threshold_recall[:-1]
-        / np.maximum(beta_squared * threshold_precision[:-1] + threshold_recall[:-1], 1e-12)
-    )
-    decision_threshold = float(thresholds[int(np.nanargmax(f2_scores))]) if len(thresholds) else 0.5
+    threshold_candidates = np.unique(np.r_[oof_probability, 0.5])
+    threshold_results = []
+    for item in threshold_candidates:
+        item_pred = (oof_probability >= item).astype(int)
+        threshold_results.append({
+            "threshold": float(item),
+            "accuracy": float(accuracy_score(y_train, item_pred)),
+            "balanced_accuracy": float(balanced_accuracy_score(y_train, item_pred)),
+            "recall": float(recall_score(y_train, item_pred, zero_division=0)),
+            "f1": float(f1_score(y_train, item_pred, zero_division=0)),
+        })
+    eligible_thresholds = [item for item in threshold_results if item["accuracy"] >= 0.80]
+    if eligible_thresholds:
+        selected_threshold = max(
+            eligible_thresholds,
+            key=lambda item: (item["recall"], item["balanced_accuracy"], item["f1"]),
+        )
+    else:
+        selected_threshold = max(threshold_results, key=lambda item: item["balanced_accuracy"])
+    decision_threshold = selected_threshold["threshold"]
     low_max, medium_max = np.quantile(oof_probability, [1 / 3, 2 / 3])
 
     model.fit(x_train, y_train)
@@ -435,7 +497,7 @@ def train_no_show(conn, df):
         "features": features,
         "threshold": decision_threshold,
         "risk_thresholds": {"low_max": float(low_max), "medium_max": float(medium_max)},
-        "selected_by": "requisito_gradient_boosting_umbral_f2_oof",
+        "selected_by": "gradient_boosting_accuracy_minima_080_y_recall_maximo_oof",
         "null_treatment": {"categorical": "most_frequent", "numeric": "median"},
     }, artifact)
 
@@ -503,12 +565,20 @@ def train_no_show(conn, df):
             "confusion_matrix": confusion_matrix(y_test, pred).tolist(),
             "binary_threshold": round(decision_threshold, 6),
             "risk_thresholds": {"low_max": round(float(low_max), 6), "medium_max": round(float(medium_max), 6)},
-            "selection_metric": "Gradient Boosting por requisito; umbral calibrado maximizando F2 con predicciones out-of-fold",
+            "selection_metric": "Gradient Boosting por requisito; umbral calibrado para maximizar recall con accuracy OOF minima de 0.80",
             "classes": ["Alta", "Media", "Baja"],
-            "target": "inasistencia binaria: no_show=1; otros estados concluidos=0",
+            "target": "inasistencia binaria: no_show/cancelada=1; asistio=0",
             "null_treatment": {"categorical": "most_frequent", "numeric": "median"},
             "cross_validation_folds": 5,
             "cross_validation": model_comparison,
+            "feature_definitions": {
+                "dias_anticipacion": "Dias entre la reserva y la cita",
+                "reprogramaciones_previas": "Cambios de fecha conocidos antes de la cita",
+                "confirmacion_recordatorio": "Confirmado, pendiente, rechazado o no enviado",
+                "anticipo_pagado": "Indica si existe un deposito previo",
+                "inasistencias_previas": "Conteo historico anterior del cliente",
+                "cancelaciones_previas": "Conteo historico anterior del cliente",
+            },
         },
         artifact,
     )

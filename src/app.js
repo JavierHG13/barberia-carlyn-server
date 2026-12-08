@@ -21,7 +21,7 @@ import saleRoutes from './routes/saleRoutes.js';
 import skillRoutes from './routes/skillRoutes.js';
 import logger from './config/logger.js';
 import { httpLogger } from './middlewares/loggerMiddleware.js';
-import { initBackupScheduler } from './config/backup.scheduler.js';
+//import { initBackupScheduler } from './config/backup.scheduler.js';
 import { appSensor } from './middlewares/appSensor.js';
 
 
@@ -35,6 +35,7 @@ const allowedOrigins = [
   'http://localhost:5173',
   'http://localhost:4200',
   'https://localhost:4200',
+  'http://localhost:4173'
 ];
 
 // Middlewares
@@ -56,10 +57,10 @@ app.use(express.json());
 app.use(appSensor); 
 app.use(express.urlencoded({ extended: true }));
 
-const backupScheduler = initBackupScheduler();
+//const backupScheduler = initBackupScheduler();
+//process.on('SIGTERM', () => backupScheduler.stop());
+//process.on('SIGINT',  () => backupScheduler.stop());
 
-process.on('SIGTERM', () => backupScheduler.stop());
-process.on('SIGINT',  () => backupScheduler.stop());
 // Sesiones
 app.use(session({
   secret: process.env.SESSION_SECRET,

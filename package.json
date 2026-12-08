@@ -7,7 +7,7 @@
     "start": "node index.js",
     "dev": "nodemon index.js",
     "ml:seed": "python ml/entrenar_modelos_conocimiento.py --seed-only --rows 1000",
-    "ml:train": "python ml/entrenar_modelos_conocimiento.py --rows 1000",
+    "ml:train": "python ml/entrenar_modelos_conocimiento.py --rows 3000",
     "ml:retrain": "python ml/entrenar_modelos_conocimiento.py --train-only",
     "ml:evidence": "node scripts/materialize-ml-evidence.js",
     "ml:evidence:reset": "node scripts/materialize-ml-evidence.js --reset",
